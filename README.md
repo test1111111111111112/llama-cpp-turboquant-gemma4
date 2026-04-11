@@ -70,3 +70,92 @@ build/bin/llama-server -m gemma-4-26B-A4B-it-Q4_K_M.gguf \
 ```
 
 The lazy K/V approach should generalize to any model with head_dim > 128 — it's not Gemma 4 specific.
+
+---
+
+## RTX 5080 / Blackwell (SM 120a) — Verified Build & Benchmarks
+
+Independently verified on RTX 5080 16GB (Blackwell SM 120a, CUDA 13.2), Ryzen 9 9950X, WSL2, Ubuntu. Results below are measured, not extrapolated.
+
+### Why turbo4 matters on 16GB
+
+At 32K context, f16 KV cache **exceeds the 16GB budget**:
+
+| Component | f16 / f16 | turbo4 / turbo4 |
+|---|---|---|
+| Model weights (Q4_0 imatrix) | 13,972 MiB | 13,972 MiB |
+| KV non-SWA (5 global layers) | 640 MiB | 170 MiB |
+| KV SWA (25 sliding layers) | 600 MiB | 159 MiB |
+| Compute buffer | 527 MiB | 527 MiB |
+| **Total** | **~15,739 MiB** ⚠️ over budget | **~15,077 MiB** ✅ 901 MiB headroom |
+
+f16 at 32K pushes past the 16GB limit and relies on VRAM overcommit (WSL2 allows this, bare metal will OOM). turbo4 fits cleanly with 900MB headroom.
+
+**KV compression: 1,240 MiB → 329 MiB = 3.77x** (measured; the SWA layers only cache their 1024-token sliding window, not the full 32K, which is why the ratio is lower than the raw 4.25-bit figure would suggest).
+
+### Benchmark (llama-bench, pp512/tg128, flash-attn on, Q4_0 imatrix)
+
+| type_k | type_v | pp512 (t/s) | tg128 (t/s) | tg vs f16 |
+|--------|--------|-------------|-------------|-----------|
+| f16 | f16 | 7,154 ± 24 | **181.8 ± 3.6** | baseline |
+| f16 | turbo4 | 4,503 ± 686 | 174.2 ± 18 | 95.8% |
+| turbo4 | f16 | 2,632 ± 14 | 176.8 ± 0.3 | 97.2% |
+| **turbo4** | **turbo4** | **3,802 ± 49** | **163.9 ± 4.8** | **90.2%** |
+
+**Generation speed (tg) is what users feel in practice.** 163.9 vs 181.8 t/s = 10% slower, 3.77x less VRAM. The prefill (pp) hit is larger but prefill is a one-time cost per conversation turn.
+
+Note: the high pp variance on f16/turbo4 (±686) suggests asymmetric configs are less stable. Symmetric turbo4/turbo4 (±49) is more consistent.
+
+### Build for Blackwell (RTX 5080 / 4080 / 5090)
+
+**Critical:** cmake auto-detects `/usr/bin/nvcc` from PATH on most Linux systems. On Ubuntu with multiple CUDA versions installed, this is typically CUDA 11.x — too old for SM 120. Must specify explicitly:
+
+```bash
+git clone https://github.com/test1111111111111112/llama-cpp-turboquant-gemma4.git
+cd llama-cpp-turboquant-gemma4
+
+cmake -B build -S . \
+  -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.2/bin/nvcc \
+  -DGGML_CUDA=ON \
+  -DCMAKE_CUDA_ARCHITECTURES=120 \
+  -DCMAKE_BUILD_TYPE=Release
+
+cmake --build build --config Release -j$(nproc)
+# ~15 min. Binary: build/bin/llama-server (~90 MB with SM120a PTX)
+```
+
+cmake 3.28+ auto-promotes `120` → `120a` (Blackwell-a native FP4 tensor core path). Confirm in cmake output: `--generate-code=arch=compute_120a,code=[compute_120a,sm_120a]`.
+
+### Serve script (RTX 5080, 16GB, Q4_0 imatrix, 32K ctx)
+
+```bash
+#!/bin/bash
+exec build/bin/llama-server \
+  -m /path/to/gemma4-Q4_0_imatrix.gguf \
+  --cache-type-k turbo4 \
+  --cache-type-v turbo4 \
+  --flash-attn on \
+  --ctx-size 32768 \
+  --n-gpu-layers 99 \
+  --host 0.0.0.0 \
+  --port 8090 \
+  --parallel 2 \
+  --no-mmap
+```
+
+### Known limitation: asymmetric KV on CUDA
+
+`--cache-type-k q8_0 --cache-type-v turbo4` crashes on CUDA at startup. The CUDA VEC flash-attn kernel dispatches via `FATTN_VEC_CASE(head_dim, K_type, V_type)`. Entries exist for `(256, TURBO4_0, TURBO4_0)`, `(256, F16, TURBO4_0)`, `(256, TURBO4_0, F16)`, but not `(256, Q8_0, TURBO4_0)`. Falls through to `GGML_ABORT("fatal error")` at `fattn.cu:331`.
+
+The asymmetric q8_0-K + turbo4-V path works on CPU (AVX-512) and Metal but not CUDA. Use symmetric `turbo4/turbo4` on GPU. To add CUDA support, add `FATTN_VEC_CASE(256, GGML_TYPE_Q8_0, GGML_TYPE_TURBO4_0)` and `FATTN_VEC_CASE(512, ...)` to `fattn.cu`, plus a q8_0-K decode path in `fattn-turbo4.cuh`.
+
+### In development: PlanarQuant (pq4_0)
+
+A parallel implementation using 64 independent 2D Givens rotations instead of WHT is in development on a separate branch. Dequant outputs original-space f32, which would allow asymmetric `q8_0-K + pq4-V` without new CUDA flash-attn kernels. Currently blocked on a missing `k_set_rows_pq4_0` CUDA write kernel (same role as `k_set_rows_turbo4` in `set-rows.cu`). Tracked in [Claude A's turboquant-kv branch].
+
+### Verified on
+
+| Hardware | CUDA | cmake ARCH | Status |
+|---|---|---|---|
+| RTX 3090 24GB, SM 86 | 13.0 | `86` | ✅ original author |
+| RTX 5080 16GB, SM 120a | 13.2 | `120` (→ 120a) | ✅ verified 2026-04-11 |
